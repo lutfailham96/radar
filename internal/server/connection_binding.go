@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,8 +15,50 @@ func bindRequestConnection(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if key := requestClusterKey(r); key != "" {
+			ctx, err := k8s.BindClusterSlot(r.Context(), key)
+			if err != nil {
+				writeClusterBindingError(w, key, err)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(k8s.CaptureConnection(r.Context())))
 	})
+}
+
+// clusterHeader names the fleet cluster a request is about; clusterParam
+// carries it on a WebSocket URL, where a browser cannot set headers.
+const (
+	clusterHeader = "X-Radar-Cluster"
+	clusterParam  = "cluster"
+)
+
+// requestClusterKey returns the cluster a request names, if any. Empty means
+// the active kubeconfig context, as before fleets existed.
+func requestClusterKey(r *http.Request) string {
+	key := strings.TrimSpace(r.Header.Get(clusterHeader))
+	if key == "" {
+		key = strings.TrimSpace(r.URL.Query().Get(clusterParam))
+	}
+	return key
+}
+
+// writeClusterBindingError refuses a request naming a cluster Radar does not
+// serve, before any Kubernetes work.
+func writeClusterBindingError(w http.ResponseWriter, key string, err error) {
+	status := http.StatusServiceUnavailable
+	code := errCodeClusterUnavailable
+	message := "That cluster has no usable connection right now. Try again once it is connected."
+	if errors.Is(err, k8s.ErrUnknownClusterSlot) {
+		status = http.StatusNotFound
+		code = errCodeUnknownCluster
+		message = "Radar does not serve a cluster named \"" + key + "\"."
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message, "error_code": code})
 }
 
 // Connection-lifecycle routes change or report the active connection and then
@@ -24,7 +67,7 @@ func isConnectionLifecycleRequest(r *http.Request) bool {
 	p := r.URL.Path
 	switch r.Method {
 	case http.MethodGet:
-		return p == "/api/connection"
+		return p == "/api/connection" || p == "/api/clusters"
 	case http.MethodPost:
 		return p == "/api/connection/retry" ||
 			p == "/api/cluster/namespace" ||
@@ -44,6 +87,7 @@ const (
 const (
 	errCodeContextChanged     = "context_changed"
 	errCodeClusterUnavailable = "cluster_unavailable"
+	errCodeUnknownCluster     = "unknown_cluster"
 )
 
 // bindWrite admits a write against the connection the caller is showing.
@@ -75,11 +119,20 @@ const (
 	admissionContextChanged
 )
 
+// captureRequestConnection returns the serving connection of the cluster the
+// request names, or of the active cluster when it names none.
+func captureRequestConnection(r *http.Request) (k8s.Admission, error) {
+	if key := requestClusterKey(r); key != "" {
+		return k8s.CaptureSlotConnection(key)
+	}
+	return k8s.CaptureServingConnection()
+}
+
 // admitConnection captures the serving connection and verifies any caller-named
 // connection ID against it. Shared by bindWrite/admitWrite and the D4
 // resource-action handlers, which each encode rejections in their own envelope.
 func admitConnection(r *http.Request) (k8s.Admission, connectionAdmissionState, error) {
-	admitted, err := k8s.CaptureServingConnection()
+	admitted, err := captureRequestConnection(r)
 	if err != nil {
 		return k8s.Admission{}, admissionUnavailable, err
 	}
