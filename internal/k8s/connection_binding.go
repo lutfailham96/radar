@@ -18,6 +18,10 @@ type Admission struct {
 	conn *Connection
 	id   string
 	done <-chan struct{}
+	// slot is the cluster slot the admission was taken from. Nil for an
+	// admission built before the fleet existed; slotOf resolves that to the
+	// default slot.
+	slot *clusterSlot
 }
 
 // Connection returns the admitted connection.
@@ -39,13 +43,19 @@ func (a Admission) Bind(ctx context.Context) context.Context {
 // against. Refused while a context operation is queued or running so nothing
 // is admitted against a connection that is being torn down.
 func CaptureServingConnection() (Admission, error) {
+	return CaptureSlotConnection(defaultSlotKey)
+}
+
+// CaptureSlotConnection returns the serving connection of one slot, the fleet
+// counterpart of CaptureServingConnection.
+func CaptureSlotConnection(slotKey string) (Admission, error) {
+	slot, ok := slotFor(slotKey)
+	if !ok {
+		return Admission{}, ErrUnknownClusterSlot
+	}
 	var a Admission
 	if !CaptureClusterReads(func() {
-		connectionStatusMu.RLock()
-		if serving != nil {
-			a = Admission{conn: serving, id: serving.id, done: serving.done}
-		}
-		connectionStatusMu.RUnlock()
+		a, _ = slot.Admission()
 	}) || a.conn == nil {
 		return Admission{}, ErrNoServingConnection
 	}
@@ -56,12 +66,7 @@ func CaptureServingConnection() (Admission, error) {
 // context operation holds the gate, for owners that only watch it retire and
 // never write through it. Writes use CaptureServingConnection.
 func ServingAdmission() (Admission, bool) {
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	if serving == nil {
-		return Admission{}, false
-	}
-	return Admission{conn: serving, id: serving.id, done: serving.done}, true
+	return defaultSlot().Admission()
 }
 
 type connectionKey struct{}
@@ -72,9 +77,10 @@ func WithConnection(ctx context.Context, c *Connection) context.Context {
 	if c == nil {
 		return Admission{}.Bind(ctx)
 	}
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	return Admission{conn: c, id: c.id, done: c.done}.Bind(ctx)
+	slot := slotOf(c)
+	slot.rlock()
+	defer slot.runlock()
+	return Admission{conn: c, id: c.id, done: c.done, slot: slot}.Bind(ctx)
 }
 
 // CaptureConnection keeps an existing admission or captures the installed connection once for a read.
@@ -107,9 +113,10 @@ func BoundServingAdmission(ctx context.Context) (Admission, context.Context, err
 	}
 	stillServing := false
 	if !CaptureClusterReads(func() {
-		connectionStatusMu.RLock()
-		stillServing = a.conn == serving && a.id == servingIDLocked()
-		connectionStatusMu.RUnlock()
+		slot := slotOf(a.conn)
+		slot.rlock()
+		stillServing = a.conn == *slot.connPtr() && a.id == slot.servingIDLocked()
+		slot.runlock()
 	}) || !stillServing {
 		return Admission{}, boundCtx, ErrNoServingConnection
 	}
@@ -130,7 +137,11 @@ func ConnectionFrom(ctx context.Context) *Connection {
 // Connection (the caches) check it inside their CaptureClusterReads callback.
 func StillBound(ctx context.Context) bool {
 	b, ok := ctx.Value(connectionKey{}).(Admission)
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	return !ok || b.conn == nil || (b.conn == serving && b.id == servingIDLocked())
+	if !ok || b.conn == nil {
+		return true
+	}
+	slot := slotOf(b.conn)
+	slot.rlock()
+	defer slot.runlock()
+	return b.conn == *slot.connPtr() && b.id == slot.servingIDLocked()
 }

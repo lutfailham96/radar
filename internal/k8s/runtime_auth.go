@@ -454,9 +454,16 @@ func probeEndpoint(ctx context.Context, probeConfig *rest.Config) (int, error) {
 // The published Error stays fixed for each auth variant; raw probe errors can
 // embed credential material and this status broadcasts to every SSE client.
 func transitionConnectedToRuntimeAuthFailure(classification string) bool {
-	connectionStatusMu.Lock()
-	if connectionStatus.State != StateConnected {
-		connectionStatusMu.Unlock()
+	return defaultSlot().transitionToAuthFailure(classification)
+}
+
+// transitionToAuthFailure demotes this slot's connected connection after
+// runtime credentials are lost.
+func (s *clusterSlot) transitionToAuthFailure(classification string) bool {
+	s.lock()
+	statusPtr := s.statusPtr()
+	if statusPtr.State != StateConnected {
+		s.unlock()
 		return false
 	}
 	message := runtimeAuthLostMessage
@@ -468,21 +475,21 @@ func transitionConnectedToRuntimeAuthFailure(classification string) bool {
 	}
 	status := ConnectionStatus{
 		State:       StateDisconnected,
-		Context:     connectionStatus.Context,
-		ClusterName: connectionStatus.ClusterName,
+		Context:     statusPtr.Context,
+		ClusterName: statusPtr.ClusterName,
 		Error:       message,
 		ErrorType:   classification,
 	}
-	status.DisconnectedAt = outageStart(connectionStatus, status, time.Now())
+	status.DisconnectedAt = outageStart(*statusPtr, status, time.Now())
 	// Demotion is this connection's point of no return: retire its ID here.
-	set := retireServingLocked()
-	connectionStatus = status
-	connectionStatusMu.Unlock()
+	set := s.retireLocked()
+	*statusPtr = status
+	s.unlock()
 	if set != nil {
 		safeReset("integrations", func() { _ = set.Close() })
 	}
 
-	runtimeAuthRecoveryOwed.Store(true)
+	s.owed().Store(true)
 	notifyConnectionChange(status)
 	return true
 }

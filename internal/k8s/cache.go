@@ -688,7 +688,7 @@ func (c *Connection) cacheIsCurrent() bool {
 	state := c.cacheState()
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	return !state.closed && c == Current()
+	return !state.closed && c == Current() && slotOf(c).isCurrent(c)
 }
 
 // parseDebugSyncDelays parses RADAR_DEBUG_SYNC_DELAY — a development seam for

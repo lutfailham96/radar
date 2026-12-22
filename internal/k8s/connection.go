@@ -57,6 +57,10 @@ type Connection struct {
 	// a retirement is refused even if the same build is admitted again.
 	id   string
 	done chan struct{}
+	// slot is the cluster slot this connection is built for. A connection
+	// admitted into another slot is refused: its clients were prepared for
+	// this one.
+	slot *clusterSlot
 	// apiUnreachableSince is when this admission's API server stopped
 	// answering reachability checks; zero while it answers. Written under
 	// connectionStatusMu and reset on each admission.
@@ -89,13 +93,21 @@ func (c *Connection) Close() {
 		safeReset("timeline", func() {
 			// A build closed before it captures a binding must not claim a later one.
 			c.timelineOnce.Do(func() {})
-			c.timelineBinding.Close()
+			if c.timelineBinding != nil {
+				c.timelineBinding.Close()
+			}
 		})
 	})
 }
 
 func (c *Connection) captureTimeline() *timeline.StoreBinding {
 	if c == nil {
+		return nil
+	}
+	// A fleet slot has no timeline store of its own yet: the timeline is one
+	// process-global store keyed by cluster context, so a second slot's events
+	// would land in the default cluster's store and its Close would retire it.
+	if c.slot != nil && !c.slot.isDefault() {
 		return nil
 	}
 	c.timelineOnce.Do(func() { c.timelineBinding = timeline.CaptureStore() })
@@ -161,7 +173,7 @@ func BoundOrCurrent(ctx context.Context) *Connection {
 }
 
 func installedConnectionLocked(config *rest.Config, clients *sharedKubernetesClients) *Connection {
-	return &Connection{config: config, clients: clients, contextName: contextName, contextBinding: contextBinding, clusterName: clusterName, contextNamespace: contextNamespace, scopeOverride: namespaceScopeOverride}
+	return &Connection{config: config, clients: clients, contextName: contextName, contextBinding: contextBinding, clusterName: clusterName, contextNamespace: contextNamespace, scopeOverride: namespaceScopeOverride, slot: defaultSlot()}
 }
 
 // newCandidateLocked installs a build on prepared clients after the previous
@@ -186,7 +198,7 @@ func (c *Connection) fresh() *Connection {
 	if c == nil {
 		return &Connection{}
 	}
-	return &Connection{config: c.config, clients: c.clients, contextName: c.contextName, contextBinding: c.contextBinding, clusterName: c.clusterName, contextNamespace: c.contextNamespace, scopeOverride: c.scopeOverride}
+	return &Connection{config: c.config, clients: c.clients, contextName: c.contextName, contextBinding: c.contextBinding, clusterName: c.clusterName, contextNamespace: c.contextNamespace, scopeOverride: c.scopeOverride, slot: c.slot}
 }
 
 func (c *Connection) Client() *kubernetes.Clientset {
@@ -311,9 +323,19 @@ func (c *Connection) ID() string {
 	if c == nil {
 		return ""
 	}
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
+	slot := slotOf(c)
+	slot.rlock()
+	defer slot.runlock()
 	return c.id
+}
+
+// slotOrNil returns the cluster slot this connection belongs to, or nil for a
+// connection built before the fleet existed (test fixtures).
+func (c *Connection) slotOrNil() *clusterSlot {
+	if c == nil {
+		return nil
+	}
+	return c.slot
 }
 
 func (c *Connection) PortForwards() *portforward.Manager {

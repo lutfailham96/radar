@@ -635,6 +635,28 @@ func PublishTestConnectionStatus(status ConnectionStatus) {
 	SetConnectionStatus(status)
 }
 
+// InstallTestFleetConnection admits a connection into the fleet slot key and
+// returns a func that detaches the slot. It exists for server tests that need a
+// second cluster to select with the cluster header.
+func InstallTestFleetConnection(key, name string) func() {
+	slot := registerSlot(key)
+	slot.mu.Lock()
+	slot.name = name
+	slot.mu.Unlock()
+	conn := &Connection{slot: slot}
+	slot.setInstalled(conn)
+	_, _, _, start := slot.admit(context.Background(), conn, ConnectionStatus{State: StateConnected, Context: name}, nil)
+	if start != nil {
+		start()
+	}
+	return func() {
+		slot.closeAdmissions()
+		slot.setInstalled(nil)
+		conn.Close()
+		removeSlot(key)
+	}
+}
+
 // ReconnectTestClient installs c as a new connection under the current context
 // name, as a reconnect does: a connection that was serving is retired and the
 // new one admitted with a new ID. Returns a func that restores the previous state.

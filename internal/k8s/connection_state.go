@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,74 +60,46 @@ var (
 
 	// Guarded by connectionStatusMu.
 	serving              *Connection
+	// connectionAdmissions counts admissions across every slot: admission IDs
+	// are unique process-wide.
 	connectionAdmissions uint64
 	admissionsClosed     bool
 )
 
-// ServingConnectionID returns the admitted connection Radar is serving, or ""
-// while nothing is serving (a switch, rescope or rebuild is between its point
-// of no return and its admission).
+// ServingConnectionID returns the admitted connection the default slot is
+// serving, or "" while nothing is serving (a switch, rescope or rebuild is
+// between its point of no return and its admission).
 func ServingConnectionID() string {
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	return servingIDLocked()
+	return defaultSlot().ServingID()
 }
 
 func servingIDLocked() string {
-	if serving == nil {
-		return ""
-	}
-	return serving.id
+	return defaultSlot().servingIDLocked()
 }
 
 func retireServingLocked() io.Closer {
-	if serving == nil {
-		return nil
-	}
-	conn := serving
-	serving = nil
-	if conn.done != nil {
-		close(conn.done)
-		conn.done = nil
-	}
-	if slot := conn.integrations.Swap(nil); slot != nil {
-		return slot.set
-	}
-	return nil
+	return defaultSlot().retireLocked()
 }
 
 // RetireServingConnection is the point of no return: called before any
 // destructive teardown, it clears the serving ID so no request can be admitted
 // against a half-retired connection. A connected status becomes connecting.
 func RetireServingConnection() {
-	connectionStatusMu.Lock()
-	if serving == nil {
-		connectionStatusMu.Unlock()
-		return
-	}
-	set := retireServingLocked()
-	status := connectionStatus
-	if status.State == StateConnected {
-		status.State = StateConnecting
-	}
-	status.ConnectionID = ""
-	status.APIUnreachableSince = ""
-	connectionStatus = status
-	connectionStatusMu.Unlock()
-	if set != nil {
-		// A panicking member must not stop the teardown that follows retirement.
-		safeReset("integrations", func() { _ = set.Close() })
-	}
-	notifyConnectionChange(status)
+	defaultSlot().retire()
 }
 
 // CloseConnectionAdmissions retires the serving connection for good: after it,
 // no publication can admit a new one. Shutdown calls it before tearing down.
 func CloseConnectionAdmissions() {
-	connectionStatusMu.Lock()
-	admissionsClosed = true
-	connectionStatusMu.Unlock()
-	RetireServingConnection()
+	fleet.mu.RLock()
+	slots := make([]*clusterSlot, 0, len(fleet.slots))
+	for _, slot := range fleet.slots {
+		slots = append(slots, slot)
+	}
+	fleet.mu.RUnlock()
+	for _, slot := range slots {
+		slot.closeAdmissions()
+	}
 }
 
 // outageStart carries DisconnectedAt from one status to the next: it starts
@@ -160,9 +131,7 @@ var (
 
 // GetConnectionStatus returns the current connection status
 func GetConnectionStatus() ConnectionStatus {
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	return connectionStatus
+	return defaultSlot().GetStatus()
 }
 
 // RegisterIntegrationBuilder is called at process setup before any admission
@@ -197,13 +166,23 @@ func RegisterAdmissionEffect(effect func(AdmissionEvent)) {
 // Settings writers hold the context operation gate. Retirement also takes
 // connectionStatusMu, since shutdown does not wait for that gate.
 func ReplaceIntegrations(conn *Connection, before, after io.Closer) bool {
-	connectionStatusMu.Lock()
-	defer connectionStatusMu.Unlock()
-	if admissionsClosed || conn == nil || serving != conn || conn.Integrations() != before {
+	slot := slotOf(conn)
+	slot.lock()
+	defer slot.unlock()
+	if *slot.closedPtr() || conn == nil || *slot.connPtr() != conn || conn.Integrations() != before {
 		return false
 	}
 	conn.integrations.Store(&integrationSlot{set: after})
 	return true
+}
+
+// slotOf returns the slot a connection belongs to, falling back to the default
+// slot for connections built without one.
+func slotOf(conn *Connection) *clusterSlot {
+	if conn != nil && conn.slot != nil {
+		return conn.slot
+	}
+	return defaultSlot()
 }
 
 var buildIntegrations func(context.Context, *Connection) (io.Closer, func())
@@ -224,48 +203,28 @@ func Admit(operation context.Context, conn *Connection, status ConnectionStatus,
 }
 
 func admit(operation context.Context, conn *Connection, status ConnectionStatus, reason AdmissionReason, switchID string, build func(context.Context, *Connection) (io.Closer, func())) bool {
-	if conn == nil || operation.Err() != nil {
+	slot := slotOf(conn)
+	// The default slot keeps the installed-connection check: its candidate is
+	// the installed one, and a stale candidate must not land on a newer one.
+	if slot.isDefault() && conn != nil && Current() != conn {
 		conn.Close()
 		return false
 	}
-	var set io.Closer
-	var start func()
-	if build != nil {
-		set, start = build(operation, conn)
-	}
-
-	clientMu.RLock()
-	connectionStatusMu.Lock()
-	if admissionsClosed || serving != nil || Current() != conn || operation.Err() != nil {
-		connectionStatusMu.Unlock()
-		clientMu.RUnlock()
-		if set != nil {
-			safeReset("integrations", func() { _ = set.Close() })
-		}
-		conn.Close()
+	ok, published, changed, start := slot.admit(operation, conn, status, build)
+	if !ok {
 		return false
 	}
-	conn.integrations.Store(&integrationSlot{set: set})
-	connectionAdmissions++
-	conn.id = bootNonce + "-" + strconv.FormatUint(connectionAdmissions, 10)
-	conn.done = make(chan struct{})
-	conn.apiUnreachableSince = time.Time{}
-	serving = conn
-	id, done := conn.id, conn.done
-	status, changed := updateConnectionStatusLocked(status)
-	connectionStatusMu.Unlock()
-	clientMu.RUnlock()
+	// The effect runs first, then the status observers, then the integration
+	// set starts: listeners must see the published admission before anything
+	// starts serving on it.
 	if admissionEffect != nil {
-		admissionEffect(AdmissionEvent{Reason: reason, Context: status.Context, SwitchID: switchID})
+		admissionEffect(AdmissionEvent{Reason: reason, Context: published.Context, SwitchID: switchID})
 	}
 	if changed {
-		connectionStatusChanged(status)
+		connectionStatusChanged(published)
 	}
 	if start != nil {
 		start()
-	}
-	if settings := reachabilitySettings.Load(); settings != nil {
-		go watchReachability(conn, id, done, *settings)
 	}
 	return true
 }
@@ -278,13 +237,34 @@ func SetConnectionStatus(status ConnectionStatus) {
 // SetConnectionStatusIfCurrent keeps a late bootstrap or liveness probe from
 // overwriting a status published after its operation was cancelled.
 func SetConnectionStatusIfCurrent(operation context.Context, status ConnectionStatus) bool {
-	connectionStatusMu.Lock()
-	if operation.Err() != nil || status.State == StateConnected && serving == nil {
-		connectionStatusMu.Unlock()
+	slot := defaultSlot()
+	slot.lock()
+	if operation.Err() != nil || status.State == StateConnected && *slot.connPtr() == nil {
+		slot.unlock()
 		return false
 	}
-	status, changed := updateConnectionStatusLocked(status)
-	connectionStatusMu.Unlock()
+	status, changed := slot.updateStatusLocked(status)
+	slot.unlock()
+	if changed {
+		connectionStatusChanged(status)
+	}
+	return true
+}
+
+// SetSlotConnectionStatusIfCurrent publishes status for one slot, the fleet
+// counterpart of SetConnectionStatusIfCurrent.
+func SetSlotConnectionStatusIfCurrent(slotKey string, operation context.Context, status ConnectionStatus) bool {
+	slot, ok := slotFor(slotKey)
+	if !ok {
+		return false
+	}
+	slot.lock()
+	if operation.Err() != nil || status.State == StateConnected && *slot.connPtr() == nil {
+		slot.unlock()
+		return false
+	}
+	status, changed := slot.updateStatusLocked(status)
+	slot.unlock()
 	if changed {
 		connectionStatusChanged(status)
 	}
@@ -292,23 +272,7 @@ func SetConnectionStatusIfCurrent(operation context.Context, status ConnectionSt
 }
 
 func updateConnectionStatusLocked(status ConnectionStatus) (ConnectionStatus, bool) {
-	status.DisconnectedAt = outageStart(connectionStatus, status, time.Now())
-	status.ConnectionID = servingIDLocked()
-	status.APIUnreachableSince = apiUnreachableSinceLocked(status)
-	status.AutoRetryStopped = status.State == StateDisconnected && automaticRetriesStopped()
-	if connectionStatus == status {
-		return status, false
-	}
-	connectionStatus = status
-
-	// Owed survives a failed recovery probe with a different classification.
-	switch {
-	case status.State == StateConnected || status.ErrorType == switchStoppedErrorType:
-		runtimeAuthRecoveryOwed.Store(false)
-	case status.State == StateDisconnected && isAuthClassification(status.ErrorType):
-		runtimeAuthRecoveryOwed.Store(true)
-	}
-	return status, true
+	return defaultSlot().updateStatusLocked(status)
 }
 
 func connectionStatusChanged(status ConnectionStatus) {
@@ -325,16 +289,17 @@ func connectionStatusChanged(status ConnectionStatus) {
 // publishAutomaticRetriesStopped flags the current disconnect so the error
 // screen stops saying Radar keeps checking in the background.
 func publishAutomaticRetriesStopped() {
-	connectionStatusMu.Lock()
-	status := connectionStatus
+	slot := defaultSlot()
+	slot.lock()
+	status := *slot.statusPtr()
 	// A Retry may have reset the count after the caller decided to stop.
 	if status.State != StateDisconnected || status.AutoRetryStopped || !automaticRetriesStopped() {
-		connectionStatusMu.Unlock()
+		slot.unlock()
 		return
 	}
 	status.AutoRetryStopped = true
-	connectionStatus = status
-	connectionStatusMu.Unlock()
+	*slot.statusPtr() = status
+	slot.unlock()
 	notifyConnectionChange(status)
 }
 
@@ -596,11 +561,12 @@ func isTLSCertificateMessage(lower string) bool {
 
 // UpdateConnectionProgress updates the progress message while connecting
 func UpdateConnectionProgress(msg string) {
-	connectionStatusMu.Lock()
-	status := connectionStatus
+	slot := defaultSlot()
+	slot.lock()
+	status := *slot.statusPtr()
 	status.ProgressMsg = msg
-	connectionStatus = status
-	connectionStatusMu.Unlock()
+	*slot.statusPtr() = status
+	slot.unlock()
 
 	notifyConnectionChange(status)
 }
@@ -713,7 +679,5 @@ func isTLSCertificateError(err error) bool {
 
 // IsConnected returns true if currently connected to a cluster
 func IsConnected() bool {
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	return connectionStatus.State == StateConnected
+	return defaultSlot().GetStatus().State == StateConnected
 }

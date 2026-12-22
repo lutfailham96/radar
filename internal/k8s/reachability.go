@@ -127,38 +127,23 @@ func jitter(d time.Duration) time.Duration {
 // setAPIUnreachable records whether admission id's API server answers, while
 // that admission is still serving, and republishes the status if it changed.
 func setAPIUnreachable(id string, unreachable bool) {
-	connectionStatusMu.Lock()
-	if serving == nil || serving.id != id || !serving.apiUnreachableSince.IsZero() == unreachable {
-		connectionStatusMu.Unlock()
-		return
-	}
-	if unreachable {
-		serving.apiUnreachableSince = time.Now().UTC()
-	} else {
-		serving.apiUnreachableSince = time.Time{}
-	}
-	status, changed := updateConnectionStatusLocked(connectionStatus)
-	connectionStatusMu.Unlock()
-	// Observers only: reachability is not a lifecycle transition, so the auth
-	// pipeline's connected/disconnected hooks must not run for it.
-	if changed {
-		notifyConnectionChange(status)
-	}
+	defaultSlot().setAPIUnreachable(id, unreachable)
 }
 
 // APIUnreachable reports whether this admission's API server has stopped
 // answering reachability checks. False once the admission has retired.
 func (a Admission) APIUnreachable() bool {
-	connectionStatusMu.RLock()
-	defer connectionStatusMu.RUnlock()
-	return a.conn != nil && a.conn.id == a.id && !a.conn.apiUnreachableSince.IsZero()
+	if a.conn == nil {
+		return false
+	}
+	slot := slotOf(a.conn)
+	slot.rlock()
+	defer slot.runlock()
+	return a.conn.id == a.id && !a.conn.apiUnreachableSince.IsZero()
 }
 
 // apiUnreachableSinceLocked is the published value of APIUnreachableSince for
 // status: set only while the serving connection is connected and flagged.
 func apiUnreachableSinceLocked(status ConnectionStatus) string {
-	if status.State != StateConnected || serving == nil || serving.apiUnreachableSince.IsZero() {
-		return ""
-	}
-	return serving.apiUnreachableSince.Format(time.RFC3339)
+	return defaultSlot().apiUnreachableSinceLocked(status)
 }

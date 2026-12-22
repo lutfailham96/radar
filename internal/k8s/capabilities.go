@@ -1627,7 +1627,7 @@ func (probe permissionProbe) publish() {
 
 func (c *Connection) permissionStateIsCurrent(state *permissionState) bool {
 	// A scope change swaps the state, so a probe that read the old scope is superseded.
-	return c == Current() && c.perms.Load() == state
+	return c == Current() && slotOf(c).isCurrent(c) && c.perms.Load() == state
 }
 
 // MaxScopeCandidates was promoted to a package variable in deadlines.go
