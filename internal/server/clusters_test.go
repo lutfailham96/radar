@@ -64,6 +64,32 @@ func TestClusterRoutesDetachUnknownCluster(t *testing.T) {
 	}
 }
 
+// The fleet handlers are only reachable when setupAppRoutes mounts them; a
+// handler-only test passes even when the route is missing from the router.
+func TestClusterRoutesAreWiredOnTheRealRouter(t *testing.T) {
+	srv := New(Config{DevMode: true})
+	want := map[string]bool{
+		"GET /api/clusters":          false,
+		"POST /api/clusters/{key}":   false,
+		"DELETE /api/clusters/{key}": false,
+	}
+	err := chi.Walk(srv.router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		key := method + " " + route
+		if _, ok := want[key]; ok {
+			want[key] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	for route, seen := range want {
+		if !seen {
+			t.Errorf("%s is not mounted on the router", route)
+		}
+	}
+}
+
 // A request naming a cluster runs against that cluster's connection, not the
 // active one.
 func TestRequestBindingPinsNamedCluster(t *testing.T) {

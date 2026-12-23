@@ -159,6 +159,8 @@ func TestRequestBindingSkipsConnectionLifecycleRoutes(t *testing.T) {
 		{http.MethodPost, "/api/workloads/Deployment/default/web/restart", true},
 		{http.MethodGet, "/api/contexts", true},
 		{http.MethodPost, "/api/contexts/cluster-b", false},
+		{http.MethodPost, "/api/clusters/prod", false},
+		{http.MethodDelete, "/api/clusters/prod", false},
 		{http.MethodGet, "/api/connection", false},
 		{http.MethodPost, "/api/connection/retry", false},
 		{http.MethodPost, "/api/cluster/namespace", false},

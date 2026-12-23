@@ -72,7 +72,10 @@ func isConnectionLifecycleRequest(r *http.Request) bool {
 		return p == "/api/connection/retry" ||
 			p == "/api/cluster/namespace" ||
 			strings.HasPrefix(p, "/api/contexts/") ||
+			strings.HasPrefix(p, "/api/clusters/") ||
 			(strings.HasPrefix(p, "/api/capi/clusters/") && strings.HasSuffix(p, "/connect"))
+	case http.MethodDelete:
+		return strings.HasPrefix(p, "/api/clusters/")
 	}
 	return false
 }

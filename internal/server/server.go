@@ -1065,6 +1065,11 @@ func (s *Server) setupAppRoutes(r chi.Router) {
 			r.Get("/connection", s.handleConnectionStatus)
 			r.Post("/connection/retry", s.handleConnectionRetry)
 
+			// Cluster fleet routes: every cluster Radar serves as its own slot.
+			r.Get("/clusters", s.handleListClusters)
+			r.Post("/clusters/{key}", s.handleAttachCluster)
+			r.Delete("/clusters/{key}", s.handleDetachCluster)
+
 			// In-product "help us improve Radar OSS" poll.
 			r.Get("/poll", s.handlePollStatus)
 			r.Post("/poll/shown", s.handlePollShown)
